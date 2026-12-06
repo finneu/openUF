@@ -199,6 +199,12 @@ USB extroot or a custom build with the crypto baked into squashfs.  Known-workin
   are the WiFi cards' reset lines. ⚠️ The `mwlwifi` driver is unmaintained and nothing here has run
   on it; WPA3 is reported elsewhere to fail with many clients. ⚠️ The identity is not validated
   either; `u6iw` is the fallback. NAND flash, so space is a non-issue
+- **HP MSM460** (also MSM430 / MSM466: one image, one DTS; dual-band 802.11n, two ath9k radios, P1020 /
+  mpc85xx, ONE socket and no switch) — use `modelmap/hpe-msm460.lua`, presenting as a U6-InWall. Under
+  the generic profile it shows up as two unadoptable devices (no `eth1` on this board). ⚠️ OpenWrt's
+  `wifi config` gives each radio its highest band, so both can come up on 5 GHz: set the dual-band
+  one to `band=2g` before adopting (the map header has the commands). ⚠️ LED name and radio order
+  unconfirmed.
 - **OpenWrt One** (dual-band 802.11ax, MT7981B / mediatek-filogic, two sockets and no switch) — use
   `modelmap/openwrt-one.lua`. Presents as a **U6 Mesh Pro** (`ufmodel/u6mp.lua`): WiFi 6 with
   **two** sockets, this board's count. The sockets are the netdevs `eth0` (2.5 GbE, Port 1) and

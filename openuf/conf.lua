@@ -25,6 +25,7 @@
 	  xiaomi-ax3000t.lua                 Xiaomi Mi Router AX3000T (DSA, 2-band)
 	  linksys-wrt3200acm.lua             Linksys WRT3200ACM     (DSA, 2-band + an unused third radio, 5 sockets; ⚠️ unverified)
 	  openwrt-one.lua                    OpenWrt One            (no switch, 2-band, 2 sockets eth0/eth1; ⚠️ unverified)
+	  hpe-msm460.lua                     HP MSM460 / 430 / 466  (no switch, 2-band 802.11n, 1 socket eth0; ⚠️ check radio bands)
 	  bt-homehub-v5a.lua                 BT Home Hub 5 Type A   (DSA, 2-band; upstream's)
 	  generic-dualband-ap.lua            any other dual-band swconfig board
 	  generic-singleband-ap.lua          any other single-band swconfig board

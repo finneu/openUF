@@ -708,6 +708,31 @@ return {
 		end
 	},
 	{
+		name = "modelmap: hpe-msm460 pins the one-socket board the generic map named eth1 on",
+		fn = function()
+			-- From msm460.dts and board.d/02_network (openwrt-24.10): enet0 is
+			-- the only ethernet enabled and the LAN is "eth0" alone. A real
+			-- MSM460 run under generic-dualband-ap (lan_cpueth "eth1", absent
+			-- here) showed up as two unadoptable devices, the announce
+			-- fallback identity and an all-zero inform.
+			local dev = dofile(MODELMAP_DIR .. "/hpe-msm460.lua")
+			assert_eq(dev.conf.net.lan_cpueth, "br-lan", "the bridge, never the missing eth1")
+			assert_eq(dev.conf.net.uplink_detect, "fdb", "uplink detected, not declared")
+			assert_nil(dev.conf.vlan, "no switch on this board")
+			assert_nil(dev.conf.net.wan_cpueth, "board.d gives it no WAN")
+			assert_eq(#dev.openwrt_boards, 1, "one DTS for MSM460/430/466, one board name")
+			assert_eq(dev.openwrt_boards[1], "hpe,msm460", "the DTS compatible")
+			local ports = dev.conf.net.ports
+			assert_eq(#ports, 1, "one socket on the case")
+			assert_eq(ports[1].idx, 1, "port 1")
+			assert_eq(ports[1].ifname, "eth0", "the only ethernet, enet0")
+			assert_nil(ports[1].uplink, "not statically flagged uplink")
+			assert_eq(dev.conf.led, "green:power", "system_green, the only status light")
+			assert_eq(dev.openuf.uap.ufmodel, "u6iw", "the validated identity")
+			assert_eq(#dev.openuf.uap.hwassign, 2, "both radios reported")
+		end
+	},
+	{
 		name = "modelmap: linksys-wrt3200acm pins the five-socket mv88e6xxx board, two of its three radios and the WPS LED",
 		fn = function()
 			-- Board-specific regression guard, from the OpenWrt tree and

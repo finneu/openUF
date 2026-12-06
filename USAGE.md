@@ -525,6 +525,10 @@ dev = dofile("modelmap/linksys-wrt3200acm.lua")
 -- eth1; presents as a U6 Mesh Pro; pin br-lan's MAC before adopting, see the file's header):
 dev = dofile("modelmap/openwrt-one.lua")
 
+-- For HP MSM460 / MSM430 / MSM466 (P1020 / mpc85xx — one socket eth0, no switch; both
+-- radios may come up on 5 GHz, set one to 2g, see the file's header):
+dev = dofile("modelmap/hpe-msm460.lua")
+
 -- For Xiaomi Mi Router AX3000T (MT7981 / filogic — DSA; adopted from upstream):
 dev = dofile("modelmap/xiaomi-ax3000t.lua")
 
