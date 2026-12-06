@@ -182,24 +182,293 @@ function M.aes_cbc_decrypt(key_hex, iv, ciphertext)
 	end
 end
 
--- AES-128-GCM encrypt (requires luacrypto with AEAD/GCM support)
+-- ── AES-128-GCM ────────────────────────────────────────────────────────────
+--
+-- The TNBU header (40 bytes) is GCM's AAD: authenticated, not encrypted. The
+-- native path feeds it with ctx:update(aad, true), and that second argument
+-- only exists from lua-openssl 0.9.2 on (upstream commit 66cd473, "support use
+-- AAD in GCM mode"). 0.8.5 -- what OpenWrt 24.10 ships -- ignores it and
+-- ENCRYPTS the header as plaintext: the ciphertext comes out 40 bytes long and
+-- the tag covers no AAD. Every GCM inform from such a device is undecryptable,
+-- and every GCM answer unreadable. It surfaced on a real HP MSM460 (24.10.6,
+-- 2026-12-06): adopted over CBC with the default key, then the controller's
+-- mgmt_cfg turned on use_aes_gcm and logged "inform decryption failed ...
+-- GeneralSecurityException" with either key on every inform after, the
+-- device seeing HTTP 400. The 25.12 lab APs carry 0.10 and never showed it.
+--
+-- So the native GCM is not trusted blindly: on first use it must reproduce a
+-- known-answer vector (pycryptodome's, the same one tests/test_crypto.lua
+-- holds). When it does not, GCM is assembled here from lua-openssl's plain
+-- AES-128-ECB, which every version has: the CTR keystream from ECB on the
+-- counter blocks, and GHASH in Lua (NIST SP 800-38D; the 4-bit table method
+-- of mbedtls' gcm.c). That path has to pass the same vector, or GCM is
+-- reported unavailable -- a device that cannot do GCM correctly is better
+-- off saying so than sending packets the controller silently rejects.
+
+local KAT_KEY = "000102030405060708090a0b0c0d0e0f"
+local KAT_IV  = "101112131415161718191a1b1c1d1e1f"
+local KAT_PT  = '{"_type":"state","probe":42}'
+local KAT_CT  = "bebca8c204c241aaec3ab0f6c05b4af5d9df50ed0264c2da93b2b5eb"
+local KAT_TAG = "245b6d60f69b94d3d94bc4e46ac809a7"
+local function kat_aad()
+	local t = {}
+	for i = 0, 39 do t[#t + 1] = string.char(i) end
+	return table.concat(t)
+end
+
+local function native_gcm_encrypt(key, iv, plaintext, aad)
+	-- The TNBU IV field is 16 bytes; OpenSSL GCM defaults to a 12-byte
+	-- nonce, so SET_IVLEN must precede init to accept the full IV.
+	local C   = _ossl.cipher
+	local ctx = C.get("aes-128-gcm"):encrypt_new()
+	ctx:ctrl(C.EVP_CTRL_GCM_SET_IVLEN, #iv)
+	ctx:init(key, iv)
+	ctx:padding(false)
+	if aad and #aad > 0 then ctx:update(aad, true) end  -- true = AAD, not plaintext
+	local ct  = ctx:update(plaintext) .. ctx:final()
+	local tag = ctx:ctrl(C.EVP_CTRL_GCM_GET_TAG, 16)
+	return ct, tag
+end
+
+local function native_gcm_decrypt(key, iv, ciphertext, tag, aad)
+	local C   = _ossl.cipher
+	local ctx = C.get("aes-128-gcm"):decrypt_new()
+	ctx:ctrl(C.EVP_CTRL_GCM_SET_IVLEN, #iv)
+	ctx:init(key, iv)
+	ctx:padding(false)
+	if aad and #aad > 0 then ctx:update(aad, true) end
+	local pt = ctx:update(ciphertext)
+	ctx:ctrl(C.EVP_CTRL_GCM_SET_TAG, tag)
+	local final = ctx:final()  -- verifies the tag; falsy on mismatch
+	if not final then error("aes_gcm_decrypt: authentication tag verification failed") end
+	return pt .. final
+end
+
+-- GCM from AES-128-ECB + GHASH in Lua -----------------------------------------
+
+local _bit
+local function B()
+	if not _bit then
+		local util = package.loaded["openuf.util"]
+			or assert(loadfile("util.lua") or loadfile("openuf/util.lua"))()
+		_bit = util.bit()
+	end
+	return _bit
+end
+
+local function ecb(key, blocks)
+	-- AES-128 for the inform, AES-256 for remotelog's syslog seal.
+	local ctx = _ossl.cipher.get(#key == 32 and "aes-256-ecb" or "aes-128-ecb"):new(true, key)
+	ctx:padding(false)
+	return ctx:update(blocks) .. ctx:final()
+end
+
+-- 16 bytes <-> four 32-bit words, most significant first.
+local function words(s, i)
+	local a1, a2, a3, a4, b1, b2, b3, b4, c1, c2, c3, c4, d1, d2, d3, d4 = s:byte(i, i + 15)
+	return a1 * 16777216 + a2 * 65536 + a3 * 256 + a4,
+		b1 * 16777216 + b2 * 65536 + b3 * 256 + b4,
+		c1 * 16777216 + c2 * 65536 + c3 * 256 + c4,
+		d1 * 16777216 + d2 * 65536 + d3 * 256 + d4
+end
+
+local function wbytes(w)
+	local band, rshift = B().band, B().rshift
+	return string.char(band(rshift(w, 24), 255), band(rshift(w, 16), 255),
+		band(rshift(w, 8), 255), band(w, 255))
+end
+
+-- The reduction constants for a 4-bit shift (mbedtls gcm.c, last4), placed
+-- in the top 16 bits of the most significant word.
+local LAST4 = {0x0000, 0x1c20, 0x3840, 0x2460, 0x7080, 0x6ca0, 0x48c0, 0x54e0,
+	0xe100, 0xfd20, 0xd940, 0xc560, 0x9180, 0x8da0, 0xa9c0, 0xb5e0}
+
+-- The 16 multiples of H by a nibble, each as four words.
+local function gcm_table(h)
+	local b = B()
+	local bxor, band, rshift, lshift = b.bxor, b.band, b.rshift, b.lshift
+	local T = {}
+	local w1, w2, w3, w4 = words(h, 1)
+	T[0] = {0, 0, 0, 0}
+	T[8] = {w1, w2, w3, w4}
+	local i = 4
+	while i > 0 do
+		-- V >>= 1 with the GCM reduction when bit 127 falls off.
+		local carry = band(w4, 1)
+		w4 = bxor(rshift(w4, 1), lshift(band(w3, 1), 31))
+		w3 = bxor(rshift(w3, 1), lshift(band(w2, 1), 31))
+		w2 = bxor(rshift(w2, 1), lshift(band(w1, 1), 31))
+		w1 = rshift(w1, 1)
+		if carry ~= 0 then w1 = bxor(w1, 0xe1000000) end
+		T[i] = {w1, w2, w3, w4}
+		i = i / 2
+	end
+	i = 2
+	while i <= 8 do
+		for j = 1, i - 1 do
+			local a, c = T[i], T[j]
+			T[i + j] = {bxor(a[1], c[1]), bxor(a[2], c[2]), bxor(a[3], c[3]), bxor(a[4], c[4])}
+		end
+		i = i * 2
+	end
+	return T
+end
+
+-- X * H, X given as four words; returns four words.
+local function gcm_mult(T, x1, x2, x3, x4)
+	local b = B()
+	local bxor, band, rshift, lshift = b.bxor, b.band, b.rshift, b.lshift
+	local xw = {x1, x2, x3, x4}
+	local z1, z2, z3, z4 = 0, 0, 0, 0
+	local first = true
+	for i = 15, 0, -1 do
+		local byte = band(rshift(xw[math.floor(i / 4) + 1], 8 * (3 - i % 4)), 255)
+		local lo, hi = band(byte, 15), rshift(byte, 4)
+		for step = 1, 2 do
+			local nib = (step == 1) and lo or hi
+			if first then
+				first = false
+			else
+				local rem = band(z4, 15)
+				z4 = bxor(rshift(z4, 4), lshift(band(z3, 15), 28))
+				z3 = bxor(rshift(z3, 4), lshift(band(z2, 15), 28))
+				z2 = bxor(rshift(z2, 4), lshift(band(z1, 15), 28))
+				z1 = bxor(rshift(z1, 4), lshift(LAST4[rem + 1], 16))
+			end
+			local t = T[nib]
+			z1, z2, z3, z4 = bxor(z1, t[1]), bxor(z2, t[2]), bxor(z3, t[3]), bxor(z4, t[4])
+		end
+	end
+	return z1, z2, z3, z4
+end
+
+-- GHASH over data already zero-padded to whole blocks, continuing from y.
+local function ghash(T, data, y1, y2, y3, y4)
+	local bxor = B().bxor
+	for i = 1, #data, 16 do
+		local a, b, c, d = words(data, i)
+		y1, y2, y3, y4 = gcm_mult(T, bxor(y1, a), bxor(y2, b), bxor(y3, c), bxor(y4, d))
+	end
+	return y1, y2, y3, y4
+end
+
+local function zpad(s)
+	local r = #s % 16
+	return r == 0 and s or s .. string.rep("\0", 16 - r)
+end
+
+local function be64(n)
+	-- Bit lengths here stay far below 2^53, so plain arithmetic is exact.
+	local hi, lo = math.floor(n / 4294967296), n % 4294967296
+	return wbytes(hi) .. wbytes(lo)
+end
+
+-- Lua 5.1's global; 5.2+ moved it (a dev machine's Lua).
+local _unpack = unpack or table.unpack
+
+local function xor_str(a, b)
+	local bxor = B().bxor
+	local out, n = {}, #a
+	for i = 1, n, 4096 do
+		local j = math.min(i + 4095, n)
+		local pa, pb = {a:byte(i, j)}, {b:byte(i, j)}
+		for k = 1, #pa do pa[k] = bxor(pa[k], pb[k]) end
+		out[#out + 1] = string.char(_unpack(pa))
+	end
+	return table.concat(out)
+end
+
+-- Returns the keystream (for n data bytes), the tag mask E(K, J0) and H's table.
+local function lua_gcm_setup(key, iv, n)
+	local h = ecb(key, string.rep("\0", 16))
+	local T = gcm_table(h)
+	local j0
+	if #iv == 12 then
+		j0 = iv .. "\0\0\0\1"
+	else
+		local a, b, c, d = ghash(T, zpad(iv) .. be64(0) .. be64(#iv * 8), 0, 0, 0, 0)
+		j0 = wbytes(a) .. wbytes(b) .. wbytes(c) .. wbytes(d)
+	end
+	-- inc32: only the last word counts, modulo 2^32.
+	local prefix = j0:sub(1, 12)
+	local _, _, _, c0 = words(j0, 1)
+	local blocks = {j0}
+	for i = 1, math.ceil(n / 16) do
+		blocks[#blocks + 1] = prefix .. wbytes((c0 + i) % 4294967296)
+	end
+	local ks = ecb(key, table.concat(blocks))
+	return ks:sub(17, 16 + n), ks:sub(1, 16), T
+end
+
+local function lua_gcm_tag(T, mask, ct, aad)
+	local a, b, c, d = ghash(T, zpad(aad) .. zpad(ct) .. be64(#aad * 8) .. be64(#ct * 8), 0, 0, 0, 0)
+	return xor_str(wbytes(a) .. wbytes(b) .. wbytes(c) .. wbytes(d), mask)
+end
+
+local function lua_gcm_encrypt(key, iv, plaintext, aad)
+	aad = aad or ""
+	local ks, mask, T = lua_gcm_setup(key, iv, #plaintext)
+	local ct = xor_str(plaintext, ks)
+	return ct, lua_gcm_tag(T, mask, ct, aad)
+end
+
+local function lua_gcm_decrypt(key, iv, ciphertext, tag, aad)
+	aad = aad or ""
+	local ks, mask, T = lua_gcm_setup(key, iv, #ciphertext)
+	local want = lua_gcm_tag(T, mask, ciphertext, aad)
+	-- Compare every byte, so the time taken does not say where it differed.
+	local diff = #want == #tag and 0 or 1
+	local bor, bxor = B().bor, B().bxor
+	for i = 1, math.min(#want, #tag) do
+		diff = bor(diff, bxor(want:byte(i), tag:byte(i)))
+	end
+	if diff ~= 0 then error("aes_gcm_decrypt: authentication tag verification failed") end
+	return xor_str(ciphertext, ks)
+end
+
+-- Which GCM runs here: "native", "lua", or false (none that passes the vector).
+-- Decided once, on first use. M._gcm_force pins it for tests.
+M._gcm_force = nil
+local _gcm_impl = nil
+local function kat_passes(enc, dec)
+	local key, iv, aad = M.hex_to_bin(KAT_KEY), M.hex_to_bin(KAT_IV), kat_aad()
+	local ok, ct, tag = pcall(enc, key, iv, KAT_PT, aad)
+	if not (ok and ct == M.hex_to_bin(KAT_CT) and tag == M.hex_to_bin(KAT_TAG)) then return false end
+	local ok2, pt = pcall(dec, key, iv, ct, tag, aad)
+	return ok2 and pt == KAT_PT
+end
+function M.gcm_impl()
+	if M._gcm_force ~= nil then return M._gcm_force end
+	if _gcm_impl ~= nil then return _gcm_impl end
+	_gcm_impl = false
+	if _ossl_ok then
+		if kat_passes(native_gcm_encrypt, native_gcm_decrypt) then
+			_gcm_impl = "native"
+		elseif kat_passes(lua_gcm_encrypt, lua_gcm_decrypt) then
+			_gcm_impl = "lua"
+			if not OPENUF_TEST_MODE then
+				io.stderr:write("crypto: this lua-openssl cannot authenticate GCM header data "
+					.. "(older than 0.9.2); using AES-GCM built on its AES-ECB instead\n")
+			end
+		elseif not OPENUF_TEST_MODE then
+			io.stderr:write("crypto: neither lua-openssl's GCM nor the ECB-based one reproduces "
+				.. "the known-answer vector -- GCM disabled, adoption cannot complete\n")
+		end
+	end
+	return _gcm_impl
+end
+
+-- AES-128-GCM encrypt
 -- aad: optional binary string for authenticated additional data (the 40-byte
 --      TNBU header per amd989/unifi-gateway; nil = no AAD)
 -- Returns: ciphertext (binary string), auth_tag (16-byte binary string)
 function M.aes_gcm_encrypt(key_hex, iv, plaintext, aad)
 	local key = M.hex_to_bin(key_hex)
-	if _ossl_ok then
-		-- The TNBU IV field is 16 bytes; OpenSSL GCM defaults to a 12-byte
-		-- nonce, so SET_IVLEN must precede init to accept the full IV.
-		local C   = _ossl.cipher
-		local ctx = C.get("aes-128-gcm"):encrypt_new()
-		ctx:ctrl(C.EVP_CTRL_GCM_SET_IVLEN, #iv)
-		ctx:init(key, iv)
-		ctx:padding(false)
-		if aad and #aad > 0 then ctx:update(aad, true) end  -- true = AAD, not plaintext
-		local ct  = ctx:update(plaintext) .. ctx:final()
-		local tag = ctx:ctrl(C.EVP_CTRL_GCM_GET_TAG, 16)
-		return ct, tag
+	local impl = M.gcm_impl()
+	if impl == "native" then
+		return native_gcm_encrypt(key, iv, plaintext, aad)
+	elseif impl == "lua" then
+		return lua_gcm_encrypt(key, iv, plaintext, aad)
 	elseif _crypto_ok and _lcrypto.aead then
 		local ctx = _lcrypto.aead("aes-128-gcm", key, iv, true)
 		-- Feed AAD if the luacrypto binding exposes updateAAD (version-dependent)
@@ -219,18 +488,11 @@ end
 -- Raises an error if authentication tag verification fails
 function M.aes_gcm_decrypt(key_hex, iv, ciphertext, tag, aad)
 	local key = M.hex_to_bin(key_hex)
-	if _ossl_ok then
-		local C   = _ossl.cipher
-		local ctx = C.get("aes-128-gcm"):decrypt_new()
-		ctx:ctrl(C.EVP_CTRL_GCM_SET_IVLEN, #iv)
-		ctx:init(key, iv)
-		ctx:padding(false)
-		if aad and #aad > 0 then ctx:update(aad, true) end
-		local pt = ctx:update(ciphertext)
-		ctx:ctrl(C.EVP_CTRL_GCM_SET_TAG, tag)
-		local final = ctx:final()  -- verifies the tag; falsy on mismatch
-		if not final then error("aes_gcm_decrypt: authentication tag verification failed") end
-		return pt .. final
+	local impl = M.gcm_impl()
+	if impl == "native" then
+		return native_gcm_decrypt(key, iv, ciphertext, tag, aad)
+	elseif impl == "lua" then
+		return lua_gcm_decrypt(key, iv, ciphertext, tag, aad)
 	elseif _crypto_ok and _lcrypto.aead then
 		local ctx = _lcrypto.aead("aes-128-gcm", key, iv, false)
 		if aad and #aad > 0 and type(ctx.updateAAD) == "function" then
@@ -254,6 +516,9 @@ function M.aes256_gcm_encrypt(key_hex, iv, plaintext, aad)
 	if not _ossl_ok then error("aes256_gcm_encrypt: needs lua-openssl") end
 	local key = M.hex_to_bin(key_hex)
 	if #key ~= 32 then error("aes256_gcm_encrypt: key must be 64 hex digits") end
+	-- The same AAD defect as the inform's GCM (see M.gcm_impl): whichever
+	-- way the AES-128 vector decided applies here, since it is one binding.
+	if M.gcm_impl() == "lua" then return lua_gcm_encrypt(key, iv, plaintext, aad) end
 	local C   = _ossl.cipher
 	local ctx = C.get("aes-256-gcm"):encrypt_new()
 	ctx:ctrl(C.EVP_CTRL_GCM_SET_IVLEN, #iv)
@@ -271,6 +536,7 @@ function M.aes256_gcm_decrypt(key_hex, iv, ciphertext, tag, aad)
 	if not _ossl_ok then error("aes256_gcm_decrypt: needs lua-openssl") end
 	local key = M.hex_to_bin(key_hex)
 	if #key ~= 32 then error("aes256_gcm_decrypt: key must be 64 hex digits") end
+	if M.gcm_impl() == "lua" then return lua_gcm_decrypt(key, iv, ciphertext, tag, aad) end
 	local C   = _ossl.cipher
 	local ctx = C.get("aes-256-gcm"):decrypt_new()
 	ctx:ctrl(C.EVP_CTRL_GCM_SET_IVLEN, #iv)
@@ -294,8 +560,8 @@ end
 
 -- Returns true if GCM is supported by the available backend
 function M.gcm_available()
-	return (_ossl_ok and _ossl.cipher ~= nil)
-		or (_crypto_ok and _lcrypto.aead ~= nil)
+	if _ossl_ok then return M.gcm_impl() ~= false end
+	return _crypto_ok and _lcrypto.aead ~= nil
 end
 
 return M

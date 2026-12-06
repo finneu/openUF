@@ -192,6 +192,18 @@ Wireless provisioning is in [wireless.md](wireless.md); VLANs and the switch in
   whose Lua has no lua-openssl rock (Lua 5.5 has none) and is CBC-only, slow and not
   constant-time -- a device that reaches it has a broken install and says so on stderr.
   Byte-identical to lua-openssl on the test VM, both directions.
+- **lua-openssl older than 0.9.2 cannot do GCM with a header, and OpenWrt 24.10 ships 0.8.5.**
+  `ctx:update(aad, true)` (the AAD flag) arrived in lua-openssl 0.9.2; 0.8.5 ignores the second
+  argument and encrypts the 40-byte TNBU header as plaintext, so the tag covers no AAD. A device on
+  24.10 adopts over CBC, the mgmt_cfg turns `use_aes_gcm` on, and every inform after it is HTTP 400
+  with `inform decryption failed ... GeneralSecurityException` for both keys in the controller's
+  log (a real HP MSM460 on 24.10.6, 2026-12-06; the 25.12 lab APs carry 0.10 and never showed it).
+  `crypto.gcm_impl()` therefore runs the pycryptodome known-answer vector against the native GCM on
+  first use and, when it fails, builds GCM from lua-openssl's AES-128-ECB plus GHASH in Lua
+  (`stderr` says which); that path must pass the same vector or GCM is reported unavailable.
+  Interop with pycryptodome checked both ways on a locally built 0.8.5 rock. `crypto._gcm_force`
+  pins the choice for tests. `lua -e` checking that `cipher.get("aes-128-gcm")` exists proves
+  nothing here -- the cipher is there in 0.8.5; only the AAD is not.
 - **`fw_caps` goes out SIGNED.** Bit `0x80000000` (MAC-based VLANs) sets the sign bit of a Java
   `int` on the controller side; `0x80101110` as an unsigned 2148537104 is out of range for the
   deserializer, so the sum is written as `0x101110 - 0x80000000 + ...` (a genuine gateway reports

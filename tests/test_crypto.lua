@@ -190,6 +190,60 @@ return {
 		end
 	},
 	{
+		-- lua-openssl before 0.9.2 (OpenWrt 24.10 ships 0.8.5) ignores
+		-- update(aad, true) and encrypts the TNBU header instead of
+		-- authenticating it, so every GCM inform failed at the controller
+		-- with HTTP 400 (a real HP MSM460, 2026-12-06). crypto.lua then
+		-- builds GCM on AES-ECB with GHASH in Lua. Pin that path to the same
+		-- pycryptodome vector, and to the native one byte for byte, so it
+		-- stays correct on the CI's newer lua-openssl that never needs it.
+		name = "crypto: the ECB-based GCM (old lua-openssl) matches the vector and the native GCM",
+		fn = function()
+			if not crypto.gcm_available() then
+				if os.getenv("OPENUF_REQUIRE_GCM") == "1" then
+					error("OPENUF_REQUIRE_GCM=1 but no GCM backend -- CI must install lua-openssl")
+				end
+				print("SKIP  ECB-based GCM (no lua-openssl)")
+				return
+			end
+			local native = crypto.gcm_impl()
+			local aad_b = {}
+			for i = 0, 39 do aad_b[#aad_b + 1] = string.char(i) end
+			local aad = table.concat(aad_b)
+			local iv  = crypto.hex_to_bin("101112131415161718191a1b1c1d1e1f")
+			crypto._gcm_force = "lua"
+			local ok, err = pcall(function()
+				local ct, tag = crypto.aes_gcm_encrypt("000102030405060708090a0b0c0d0e0f", iv,
+					'{"_type":"state","probe":42}', aad)
+				assert_bytes_eq(ct, crypto.hex_to_bin(
+					"bebca8c204c241aaec3ab0f6c05b4af5d9df50ed0264c2da93b2b5eb"), "vector ciphertext")
+				assert_bytes_eq(tag, crypto.hex_to_bin("245b6d60f69b94d3d94bc4e46ac809a7"), "vector tag")
+				assert_error(function()
+					crypto.aes_gcm_decrypt("000102030405060708090a0b0c0d0e0f", iv, ct, tag,
+						string.rep("\2", 40))
+				end, "a changed header must fail verification")
+				-- Against the native GCM, across lengths that end mid-block,
+				-- on a block boundary, and empty.
+				if native == "native" then
+					for _, n in ipairs({0, 1, 15, 16, 17, 255, 4096, 9001}) do
+						local pt = string.rep("\171", n)
+						crypto._gcm_force = "lua"
+						local c1, t1 = crypto.aes_gcm_encrypt(crypto.DEFAULT_KEY, FIXED_IV, pt, aad)
+						crypto._gcm_force = "native"
+						local c2, t2 = crypto.aes_gcm_encrypt(crypto.DEFAULT_KEY, FIXED_IV, pt, aad)
+						assert_bytes_eq(c1, c2, "ciphertext equals native at " .. n .. " bytes")
+						assert_bytes_eq(t1, t2, "tag equals native at " .. n .. " bytes")
+						crypto._gcm_force = "lua"
+						assert_eq(crypto.aes_gcm_decrypt(crypto.DEFAULT_KEY, FIXED_IV, c2, t2, aad), pt,
+							"decrypts the native output at " .. n .. " bytes")
+					end
+				end
+			end)
+			crypto._gcm_force = nil
+			if not ok then error(err, 0) end
+		end
+	},
+	{
 		name = "crypto: GCM decrypt fails on tampered AAD or tag",
 		fn = function()
 			if not crypto.gcm_available() then

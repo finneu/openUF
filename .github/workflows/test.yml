@@ -27,6 +27,15 @@ jobs:
       - name: Run tests
         run: OPENUF_REQUIRE_GCM=1 lua5.1 tests/run_tests.lua
 
+      # OpenWrt 24.10 ships lua-openssl 0.8.5, which cannot authenticate GCM
+      # header data (docs/agents/daemon.md); crypto.lua then builds GCM on
+      # AES-ECB. The suite again on that exact version, so the fallback path
+      # is what runs.
+      - name: Run tests on lua-openssl 0.8.5 (OpenWrt 24.10)
+        run: |
+          luarocks --lua-version 5.1 --tree "$RUNNER_TEMP/lo085" install openssl 0.8.5-1 LUA_INCDIR=/usr/include/lua5.1
+          LUA_CPATH="$RUNNER_TEMP/lo085/lib/lua/5.1/?.so;;" OPENUF_REQUIRE_GCM=1 lua5.1 tests/run_tests.lua
+
   simulate:
     name: End-to-end adoption simulation
     runs-on: ubuntu-latest
