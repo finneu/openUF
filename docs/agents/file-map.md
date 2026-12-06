@@ -96,6 +96,8 @@ update.sh           on-device updater (installed as openuf-update): backup, inst
                     conf.lua, restart, wait for /tmp/openuf-status, roll back on failure
 tools/              dist.sh (package), check.sh (preflight), simulate.sh (e2e),
                     deploy.sh (push a build to adopted APs and run update.sh on each),
+                    offline-bundle.sh + offline-feeds.py + offline-install.sh (the offline
+                    installer tarball for one release/target; installers.md),
                     heartbeat-probe.lua (what one inform costs a board: forks and reads),
                     cfg-coverage.lua (replay a captured system_cfg through every parser and
                     sort each key into consumed / inert / ignored; the suite dofile()s it,

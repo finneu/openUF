@@ -46,6 +46,10 @@ sh tools/deploy.sh <ap-ip>...           # OPENUF_SSH_PASS=... for a password-pro
 # which on a device that also has the package installed is the dormant copy.
 sh tools/hotpatch.sh [--repush] <ap-ip>  # --repush blanks cfgversion for a full config push
 
+# Offline installer for one device: release + target from its /etc/openwrt_release.
+# Same LUA_PATH need as dist.sh --verify, which it runs first.
+sh tools/offline-bundle.sh --release 24.10.5 --target ath79/generic
+
 # Shell syntax — BOTH, every time (see "Shell code" below)
 bash -n setup.sh && dash -n setup.sh
 ```

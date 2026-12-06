@@ -188,6 +188,53 @@ page uses and `--install` the foreground one.
 - Run on the VM 2026-11-22: 0.4.0 → 0.4.1 by command line and by the button, and a rollback
   forced with an unloadable configuration. Not run: opkg, the tarball path, a real AP.
 
+## The offline installer (`tools/offline-bundle.sh`)
+
+One tarball per OpenWrt **release and target** (`DISTRIB_RELEASE`/`DISTRIB_TARGET` in the
+device's `/etc/openwrt_release`): kmods load only on the kernel they were built for, and
+library names carry the release's ABI, so `install-offline.sh` refuses any other pair
+rather than trying. Built on a machine with internet; the device needs none. Run in a chroot
+of the official x86/64 rootfs of 24.10.5 (opkg) and 25.12.6 (apk) under `unshare -n`
+(2026-12-06): the whole setup.sh run, every package from the bundle, feeds restored.
+Not yet run on real hardware.
+
+- **It drives setup.sh, it does not copy it.** setup.sh already takes a local tree
+  (`OPENUF_SRC`), local packages (`OPENUF_PKG_DIR`) and a local rrb-unifi
+  (`RRB_UNIFI_DIR`); the wrapper sets all three. The package lists the mirror needs are
+  read out of setup.sh (`REQUIRED=`, every `OPTIONAL=`, the wpad `WANT=` lists and the
+  basic builds' loop) and the packages' Makefiles at build time, so a package added there
+  is bundled without touching the bundler. Renaming those variables breaks the bundler,
+  loudly (it checks it found them).
+- **The feeds are swapped, not bypassed.** The bundle's `mirror/` holds upstream's index
+  files byte for byte (`Packages.gz` + `Packages.sig`; `packages.adb`) under the same paths
+  as on downloads.openwrt.org, plus the dependency closure's package files. The device's
+  `distfeeds` file is pointed at it for the run, so setup.sh, install.sh, `openuf-deps.sh`
+  and `rrb-unifi-setup` (which runs its own `apk update`/`opkg update`) all resolve locally,
+  and the indexes are still verified against the device's own keys. Restored on every exit
+  path (an EXIT trap, and explicitly before the reboot).
+- **The reboot moved into the wrapper.** setup.sh reboots as its last line; from inside it
+  the feeds would never be restored and would name a `/tmp` directory the boot erased.
+  setup.sh always gets `--no-reboot`; the wrapper restores the feeds, then reboots with
+  setup.sh's default (yes; `--no-reboot` is honoured, `--yes` answers it).
+- **The wpad put-back needs its file offline.** setup.sh removes the basic build before it
+  adds the full one and re-adds the basic one when that fails -- online that cannot fail,
+  offline it needs the basic build in the bundle or the radios end up with no hostapd. The
+  default bundle carries every variant (about half its size); `--wpad-crypto` trims to one
+  crypto library, and the wrapper then checks the device's installed build is covered
+  before anything changes.
+- **apk's index is binary (ADB).** `offline-feeds.py` reads the subset an index uses and
+  checks itself against the `index.json` upstream publishes beside every `packages.adb`
+  (whose keys are the ABI-less names: `libgcc` for the package `libgcc1`). A mismatch
+  aborts the build. In 24.10 `libc` and `kernel` are in no feed; they are reported as
+  "must already be in the firmware", which they always are.
+- **Without the openuf/luci-app-openuf release packages the bundle is headless-only.**
+  They come from the openUF GitHub release (or `--openuf-pkgs DIR`); when neither is
+  available the wrapper adds `--headless` and refuses `--web`, rather than failing in
+  phase 4. Size: ~16-18 MB on x86_64 with every wpad variant, ~8 MB with
+  `--wpad-crypto mbedtls --no-unifi-roaming --headless-only`. Unpack it on the device with
+  `ssh root@ap 'tar -xzf - -C /tmp' < bundle.tar.gz` to avoid holding both the tarball and
+  the tree in RAM.
+
 ## Landmines
 
 - **Two install prefixes, one rule for the configuration.** The OpenWrt package installs

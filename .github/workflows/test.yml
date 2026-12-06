@@ -98,6 +98,9 @@ jobs:
           dash -n update.sh
           dash -n tools/deploy.sh
           bash -n openuf/hook/openuf-deps.sh && dash -n openuf/hook/openuf-deps.sh
+          bash -n tools/offline-bundle.sh && dash -n tools/offline-bundle.sh
+          bash -n tools/offline-install.sh && dash -n tools/offline-install.sh
+          python3 -m py_compile tools/offline-feeds.py
           bash -n openuf/hook/openuf-ota.sh && dash -n openuf/hook/openuf-ota.sh
           bash -n openuf/hook/openuf-cli.sh && dash -n openuf/hook/openuf-cli.sh
           bash -n openuf/hook/openuf-rrb.sh && dash -n openuf/hook/openuf-rrb.sh

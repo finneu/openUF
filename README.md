@@ -146,6 +146,12 @@ opkg install ./openuf_<ver>_all.ipk ./luci-app-openuf_<ver>_all.ipk         # Op
 openuf deps --install        # swaps a wpad-basic build for the full one
 ```
 
+No internet on the device? `sh tools/offline-bundle.sh --release <ver> --target <target>`
+(both from the device's `/etc/openwrt_release`), run from a checkout on a machine that has
+it, builds one tarball with openUF, the roaming plugin and every OpenWrt package setup.sh
+installs; on the device, unpack it in `/tmp` and run `install-offline.sh` with any setup.sh
+options.
+
 Upgrades: `openuf ota --install` on the device or *Check for updates* on the LuCI overview (the latest release, checksum-verified, rolled back if it does not start); `openuf-update` for a branch or a local archive. The
 [usage guide](USAGE.md) covers configuration, the device page, upgrading, uninstalling and
 troubleshooting.
